@@ -61,8 +61,21 @@ type RedfishConfig struct {
 	Password           string       `json:"password"`
 	TLSServerCACert    string       `json:"tls_server_ca_cert,omitempty"`
 	InsecureSkipVerify bool         `json:"insecure_skip_verify"`
-	DiscoveryEnabled   bool         `json:"discovery_enabled"`
-	DiscoveryInterval  int          `json:"discovery_interval"`
+	// ReadOnly uses a pointer so JSON loading can detect whether the field was
+	// explicitly set. When omitted from the JSON file, it defaults to true (safe).
+	// Use ReadOnlyValue() to get the effective boolean.
+	ReadOnly          *bool `json:"read_only,omitempty"`
+	DiscoveryEnabled  bool  `json:"discovery_enabled"`
+	DiscoveryInterval int   `json:"discovery_interval"`
+}
+
+// ReadOnlyValue returns the effective read-only setting.
+// Defaults to true (safe) when not explicitly set in JSON config.
+func (r *RedfishConfig) ReadOnlyValue() bool {
+	if r.ReadOnly == nil {
+		return true
+	}
+	return *r.ReadOnly
 }
 
 // Validate validates the Redfish configuration
@@ -92,6 +105,7 @@ func (r *RedfishConfig) Validate() error {
 type MCPConfig struct {
 	Transport MCPTransport `json:"transport"`
 	LogLevel  string       `json:"log_level"`
+	Port      int          `json:"port,omitempty"` // Listen port for SSE/HTTP transports
 }
 
 // Validate validates the MCP configuration
@@ -104,6 +118,15 @@ func (m *MCPConfig) Validate() error {
 	validLogLevels := []string{"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
 	if !slices.Contains(validLogLevels, strings.ToUpper(m.LogLevel)) {
 		return fmt.Errorf("invalid log_level: %s. Must be one of: %v", m.LogLevel, validLogLevels)
+	}
+
+	// Non-stdio transports require a valid listen port.
+	if m.Transport != MCPTransportStdio {
+		if m.Port < 1 || m.Port > 65535 {
+			return fmt.Errorf("port must be between 1 and 65535 for %s transport, got: %d", m.Transport, m.Port)
+		}
+	} else if m.Port != 0 && (m.Port < 1 || m.Port > 65535) {
+		return fmt.Errorf("port must be between 1 and 65535, got: %d", m.Port)
 	}
 
 	m.LogLevel = strings.ToUpper(m.LogLevel)

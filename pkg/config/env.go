@@ -110,6 +110,7 @@ func loadRedfishConfig() (*RedfishConfig, error) {
 		return nil, err
 	}
 
+	readOnly := getEnvBool("REDFISH_READ_ONLY", true) // Default TRUE — write tools blocked unless explicitly disabled
 	config := &RedfishConfig{
 		Hosts:              hosts,
 		Port:               port,
@@ -118,6 +119,7 @@ func loadRedfishConfig() (*RedfishConfig, error) {
 		Password:           getEnv("REDFISH_PASSWORD", ""),
 		TLSServerCACert:    getEnv("REDFISH_SERVER_CA_CERT", ""),
 		InsecureSkipVerify: getEnvBool("REDFISH_INSECURE_SKIP_VERIFY", false),
+		ReadOnly:           &readOnly,
 		DiscoveryEnabled:   getEnvBool("REDFISH_DISCOVERY_ENABLED", false),
 		DiscoveryInterval:  discoveryInterval,
 	}
@@ -141,9 +143,15 @@ func loadMCPConfig() (*MCPConfig, error) {
 		}
 	}
 
+	mcpPort, err := getEnvInt("MCP_PORT", 8000, 1, 65535)
+	if err != nil {
+		return nil, err
+	}
+
 	config := &MCPConfig{
 		Transport: transport,
 		LogLevel:  getEnv("MCP_REDFISH_LOG_LEVEL", "INFO"),
+		Port:      mcpPort,
 	}
 
 	return config, nil

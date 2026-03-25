@@ -46,6 +46,10 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Ensure all Redfish sessions are logged out on exit, even if the
+	// process is killed by the parent (agentgateway closing stdin).
+	defer server.Close()
+
 	// Set up signal handling for graceful shutdown
 	ctx, cancel := signal.NotifyContext(context.Background(),
 		os.Interrupt, syscall.SIGTERM)
@@ -55,6 +59,7 @@ func main() {
 	logger.Info("Starting Redfish MCP server")
 	if err := server.Start(ctx); err != nil {
 		logger.Error("Server failed to start", "error", err)
+		server.Close() // os.Exit skips defers — close sessions explicitly
 		os.Exit(1)
 	}
 

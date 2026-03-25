@@ -20,6 +20,7 @@ type Client struct {
 	baseURL      string
 	httpClient   *http.Client
 	sessionToken string
+	sessionURL   string // full URL of the session resource, used for DELETE on logout
 	logger       *slog.Logger
 }
 
@@ -117,33 +118,90 @@ func (c *Client) loginSession() error {
 		return fmt.Errorf("failed to decode session response: %w", err)
 	}
 
+	// Capture the session resource URL so we can DELETE it on logout.
+	// iDRAC returns the URL in the Location header (preferred) or @odata.id body field.
+	if loc := resp.Header.Get("Location"); loc != "" {
+		// Location may be a relative path — normalise to full URL.
+		if strings.HasPrefix(loc, "/") {
+			c.sessionURL = c.baseURL + loc
+		} else {
+			c.sessionURL = loc
+		}
+	} else if odataID, ok := sessionResp["@odata.id"].(string); ok && odataID != "" {
+		c.sessionURL = c.baseURL + odataID
+	}
+
 	// Extract X-Auth-Token from response headers
 	if token := resp.Header.Get("X-Auth-Token"); token != "" {
 		c.sessionToken = token
-		c.logger.Info("Session authentication successful")
+		c.logger.Info("Session authentication successful", "sessionURL", c.sessionURL)
 		return nil
 	}
 
 	// Fallback: try to extract from response body
 	if token, ok := sessionResp["token"].(string); ok {
 		c.sessionToken = token
-		c.logger.Info("Session authentication successful")
+		c.logger.Info("Session authentication successful", "sessionURL", c.sessionURL)
 		return nil
 	}
 
 	return fmt.Errorf("no session token found in response")
 }
 
-// Logout ends the session
+// Logout ends the session by sending HTTP DELETE to the session resource URL.
+// iDRAC limits concurrent sessions to 4-6; failing to DELETE causes RAC0218 exhaustion.
+// Session fields are only cleared on a successful DELETE; errors are returned to the
+// caller so they can decide whether to retry or surface the leak.
 func (c *Client) Logout() error {
 	if c.sessionToken == "" {
-		return nil // No session to logout from
+		return nil // No active session
 	}
 
-	// For session auth, we don't need to explicitly logout
-	// The session will expire on the server side
+	// For basic auth there is no server-side session to delete.
+	if c.config.AuthMethod == AuthMethodBasic {
+		c.sessionToken = ""
+		return nil
+	}
+
+	if c.sessionURL == "" {
+		c.logger.Warn("No session URL captured; cannot DELETE session — iDRAC slot may leak")
+		// Clear local state even though we cannot free the server-side slot.
+		c.sessionToken = ""
+		return fmt.Errorf("logout failed: no session URL available — iDRAC session slot may leak")
+	}
+
+	// Send DELETE to the session URL to free the iDRAC session slot.
+	req, err := http.NewRequest("DELETE", c.sessionURL, nil)
+	if err != nil {
+		// Do NOT clear state — the server-side session is still live.
+		return fmt.Errorf("logout failed: could not create DELETE request: %w", err)
+	}
+
+	req.Header.Set("X-Auth-Token", c.sessionToken)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		// Do NOT clear state — we cannot confirm the session was deleted.
+		return fmt.Errorf("logout DELETE request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		body, _ := io.ReadAll(resp.Body)
+		// Do NOT clear state — the DELETE was rejected by the server.
+		c.logger.Warn("Logout returned non-success status",
+			"status", resp.StatusCode, "sessionURL", c.sessionURL)
+		return &RedfishError{
+			Message: fmt.Sprintf("logout DELETE returned HTTP %d: %s", resp.StatusCode, string(body)),
+			Code:    resp.StatusCode,
+		}
+	}
+
+	// DELETE succeeded — safe to clear local session state.
+	c.logger.Info("Session deleted successfully", "sessionURL", c.sessionURL)
 	c.sessionToken = ""
-	c.logger.Info("Session cleared")
+	c.sessionURL = ""
 	return nil
 }
 
@@ -330,9 +388,9 @@ func (c *Client) addAuthHeaders(req *http.Request) error {
 
 // Close closes the client and cleans up resources
 func (c *Client) Close() error {
-	c.Logout()
+	err := c.Logout()
 	if c.httpClient != nil {
 		c.httpClient.CloseIdleConnections()
 	}
-	return nil
+	return err
 }
